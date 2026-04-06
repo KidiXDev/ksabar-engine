@@ -65,6 +65,7 @@ type Config struct {
 	ChunkSize     int64
 	Connections   int
 	AutoStart     bool
+	ShutdownGrace time.Duration
 }
 
 func DefaultConfig() Config {
@@ -73,5 +74,17 @@ func DefaultConfig() Config {
 		ChunkSize:     4 * 1024 * 1024,
 		Connections:   4,
 		AutoStart:     true,
+		ShutdownGrace: 10 * time.Second,
 	}
+}
+
+type ManagerMetrics struct {
+	QueuedJobs      int
+	ActiveJobs      int
+	TotalJobs       int
+	CompletedJobs   int64
+	FailedJobs      int64
+	RetriedRequests int64
+	DownloadedBytes int64
+	LastPersistErr  string
 }

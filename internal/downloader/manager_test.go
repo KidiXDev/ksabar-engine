@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func newFakeRunner() *fakeRunner {
 	return &fakeRunner{control: map[string]chan struct{}{}, done: map[string]bool{}}
 }
 
-func (f *fakeRunner) Run(ctx context.Context, job *Job, _ ProgressFunc) error {
+func (f *fakeRunner) Run(ctx context.Context, job *Job, _ RunnerHooks) error {
 	f.mu.Lock()
 	if f.done[job.ID] {
 		f.mu.Unlock()
@@ -85,11 +86,11 @@ func TestManagerQueueOrderAndAutoStart(t *testing.T) {
 		t.Fatalf("NewManager error: %v", err)
 	}
 
-	j1, err := m.AddJob("https://example.com/a.bin", "a.bin", 1)
+	j1, err := m.AddJob("https://example.com/a.bin", filepath.Join(t.TempDir(), "a.bin"), 1)
 	if err != nil {
 		t.Fatalf("AddJob 1 error: %v", err)
 	}
-	j2, err := m.AddJob("https://example.com/b.bin", "b.bin", 1)
+	j2, err := m.AddJob("https://example.com/b.bin", filepath.Join(t.TempDir(), "b.bin"), 1)
 	if err != nil {
 		t.Fatalf("AddJob 2 error: %v", err)
 	}
@@ -103,6 +104,29 @@ func TestManagerQueueOrderAndAutoStart(t *testing.T) {
 
 	runner.complete(j2.ID)
 	waitForStatus(t, m, j2.ID, StatusCompleted)
+}
+
+func TestManagerShutdownPausesRunningJobs(t *testing.T) {
+	store := &fakeStore{}
+	runner := newFakeRunner()
+	m, err := NewManager(Config{MaxConcurrent: 1, Connections: 1, ChunkSize: 1024, AutoStart: true}, store, runner)
+	if err != nil {
+		t.Fatalf("NewManager error: %v", err)
+	}
+
+	job, err := m.AddJob("https://example.com/shutdown.bin", filepath.Join(t.TempDir(), "shutdown.bin"), 1)
+	if err != nil {
+		t.Fatalf("AddJob error: %v", err)
+	}
+	waitForStatus(t, m, job.ID, StatusRunning)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown error: %v", err)
+	}
+
+	waitForStatus(t, m, job.ID, StatusPaused)
 }
 
 func waitForStatus(t *testing.T, m *Manager, id string, want JobStatus) {

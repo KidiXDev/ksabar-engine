@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,13 +65,50 @@ func (s *JSONStore) Save(state *downloader.ManagerState) error {
 	}
 
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
 		return fmt.Errorf("write temp state: %w", err)
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return fmt.Errorf("write temp state: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("sync temp state: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp state: %w", err)
 	}
 
 	if err := os.Rename(tmp, s.path); err != nil {
-		return fmt.Errorf("replace state file: %w", err)
+		if removeErr := os.Remove(s.path); removeErr != nil && !os.IsNotExist(removeErr) {
+			return fmt.Errorf("replace state file: remove old: %w", removeErr)
+		}
+		if retryErr := os.Rename(tmp, s.path); retryErr != nil {
+			return fmt.Errorf("replace state file: %w", retryErr)
+		}
+	}
+	if err := syncDir(filepath.Dir(s.path)); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+
+	if err := dir.Sync(); err != nil {
+		// Some filesystems do not support directory sync.
+		if errors.Is(err, os.ErrInvalid) {
+			return nil
+		}
+		return nil
+	}
 	return nil
 }

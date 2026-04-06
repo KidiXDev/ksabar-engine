@@ -3,8 +3,11 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,21 +20,36 @@ import (
 	"github.com/kidixdev/ksabar-engine/internal/downloader/store"
 )
 
+var errQuitRequested = errors.New("quit requested")
+
 type App struct {
-	manager *downloader.Manager
+	manager       *downloader.Manager
+	shutdownGrace time.Duration
 }
 
 func NewApp() (*App, error) {
 	cfg := downloader.DefaultConfig()
 
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+
 	statePath := filepath.Join(".ksabar", "state.json")
 	stateStore := store.NewJSONStore(statePath)
 
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   16,
+		DisableCompression:    true,
+	}
 	httpClient := &http.Client{
-		Timeout: 0,
-		Transport: &http.Transport{
-			DisableCompression: true,
-		},
+		Timeout:   6 * time.Hour,
+		Transport: transport,
 	}
 
 	runner := downloader.NewHTTPDownloader(httpClient, cfg.ChunkSize, cfg.Connections)
@@ -39,36 +57,62 @@ func NewApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	mgr.SetLogger(logger)
 
-	return &App{manager: mgr}, nil
+	return &App{
+		manager:       mgr,
+		shutdownGrace: cfg.ShutdownGrace,
+	}, nil
 }
 
 func (a *App) Run(ctx context.Context) error {
 	fmt.Println("ksabar-engine CLI")
-	fmt.Println("Commands: add <url> <output> [connections], start <id|all>, pause <id>, resume <id>, remove <id>, list, status <job-id>, help, quit")
+	fmt.Println("Commands: add <url> <output> [connections], start <id|all>, pause <id>, resume <id>, remove <id>, list, status <job-id>, metrics, help, quit")
 
-	reader := bufio.NewScanner(os.Stdin)
+	lines := make(chan string)
+	readErr := make(chan error, 1)
+	go readInput(lines, readErr)
+
+	fmt.Print("> ")
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
-		default:
-		}
-
-		fmt.Print("> ")
-		if !reader.Scan() {
-			return nil
-		}
-
-		line := strings.TrimSpace(reader.Text())
-		if line == "" {
-			continue
-		}
-
-		if err := a.handle(line); err != nil {
-			fmt.Printf("error: %v\n", err)
+			return a.shutdown()
+		case err := <-readErr:
+			if err != nil {
+				return a.shutdown()
+			}
+			return a.shutdown()
+		case line, ok := <-lines:
+			if !ok {
+				return a.shutdown()
+			}
+			line = strings.TrimSpace(line)
+			if line == "" {
+				fmt.Print("> ")
+				continue
+			}
+			if err := a.handle(line); err != nil {
+				if errors.Is(err, errQuitRequested) {
+					return a.shutdown()
+				}
+				fmt.Printf("error: %v\n", err)
+			}
+			fmt.Print("> ")
 		}
 	}
+}
+
+func readInput(lines chan<- string, readErr chan<- error) {
+	defer close(lines)
+	reader := bufio.NewScanner(os.Stdin)
+	reader.Buffer(make([]byte, 0, 64*1024), 1*1024*1024)
+
+	for reader.Scan() {
+		lines <- reader.Text()
+	}
+	readErr <- reader.Err()
+	close(readErr)
 }
 
 func (a *App) handle(line string) error {
@@ -86,6 +130,7 @@ func (a *App) handle(line string) error {
 		fmt.Println("remove <job-id>")
 		fmt.Println("list")
 		fmt.Println("status <job-id>")
+		fmt.Println("metrics")
 		fmt.Println("quit")
 		return nil
 	case "add":
@@ -138,13 +183,20 @@ func (a *App) handle(line string) error {
 		}
 		a.watchJobStatus(parts[1])
 		return nil
+	case "metrics":
+		a.printMetrics()
+		return nil
 	case "quit", "exit":
-		os.Exit(0)
+		return errQuitRequested
 	default:
 		return fmt.Errorf("unknown command: %s", parts[0])
 	}
+}
 
-	return nil
+func (a *App) shutdown() error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), a.shutdownGrace)
+	defer cancel()
+	return a.manager.Shutdown(shutdownCtx)
 }
 
 func (a *App) watchJobStatus(id string) {
@@ -285,4 +337,13 @@ func (a *App) printJobs() {
 		)
 	}
 	_ = w.Flush()
+}
+
+func (a *App) printMetrics() {
+	m := a.manager.Metrics()
+	fmt.Printf("jobs: total=%d queued=%d active=%d completed=%d failed=%d\n", m.TotalJobs, m.QueuedJobs, m.ActiveJobs, m.CompletedJobs, m.FailedJobs)
+	fmt.Printf("transfer: downloaded=%s retries=%d\n", humanBytes(m.DownloadedBytes), m.RetriedRequests)
+	if m.LastPersistErr != "" {
+		fmt.Printf("persistence_error: %s\n", m.LastPersistErr)
+	}
 }

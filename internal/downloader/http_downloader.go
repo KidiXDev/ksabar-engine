@@ -5,26 +5,43 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 var errRangeNotHonored = errors.New("range not honored by server")
 
 type ProgressFunc func(chunkIndex int, delta int64)
 
+type RunnerHooks struct {
+	OnProgress ProgressFunc
+	OnState    func(snapshot *Job)
+	OnRetry    func(stage string, attempt int, err error)
+}
+
 type Runner interface {
-	Run(ctx context.Context, job *Job, onProgress ProgressFunc) error
+	Run(ctx context.Context, job *Job, hooks RunnerHooks) error
+}
+
+type RetryPolicy struct {
+	MaxAttempts int
+	BaseBackoff time.Duration
+	MaxBackoff  time.Duration
 }
 
 type HTTPDownloader struct {
-	client     *http.Client
-	chunkSize  int64
-	connPerJob int
+	client       *http.Client
+	chunkSize    int64
+	connPerJob   int
+	retryPolicy  RetryPolicy
+	requestDelay time.Duration
 }
 
 func NewHTTPDownloader(client *http.Client, chunkSize int64, connPerJob int) *HTTPDownloader {
@@ -34,15 +51,22 @@ func NewHTTPDownloader(client *http.Client, chunkSize int64, connPerJob int) *HT
 	if connPerJob < 1 {
 		connPerJob = 1
 	}
+
 	return &HTTPDownloader{
 		client:     client,
 		chunkSize:  chunkSize,
 		connPerJob: connPerJob,
+		retryPolicy: RetryPolicy{
+			MaxAttempts: 4,
+			BaseBackoff: 200 * time.Millisecond,
+			MaxBackoff:  2 * time.Second,
+		},
+		requestDelay: 50 * time.Millisecond,
 	}
 }
 
-func (d *HTTPDownloader) Run(ctx context.Context, job *Job, onProgress ProgressFunc) error {
-	probe, err := d.probe(ctx, job.URL)
+func (d *HTTPDownloader) Run(ctx context.Context, job *Job, hooks RunnerHooks) error {
+	probe, err := d.probe(ctx, job.URL, hooks)
 	if err != nil {
 		return err
 	}
@@ -59,6 +83,7 @@ func (d *HTTPDownloader) Run(ctx context.Context, job *Job, onProgress ProgressF
 	if probe.LastModified != "" {
 		job.LastModified = probe.LastModified
 	}
+	emitState(hooks, job)
 
 	if err := os.MkdirAll(filepath.Dir(job.OutputPath), 0o755); err != nil {
 		return fmt.Errorf("create output dir: %w", err)
@@ -96,13 +121,15 @@ func (d *HTTPDownloader) Run(ctx context.Context, job *Job, onProgress ProgressF
 
 	if job.RangeSupported && job.TotalSize > 0 && connections > 1 {
 		if len(job.Chunks) == 0 {
-			chunks, err := PlanChunks(job.TotalSize, connections, d.chunkSize)
-			if err != nil {
-				return err
+			chunks, planErr := PlanChunks(job.TotalSize, connections, d.chunkSize)
+			if planErr != nil {
+				return planErr
 			}
 			job.Chunks = chunks
 		}
-		err = d.downloadMultipart(ctx, f, job, onProgress)
+		emitState(hooks, job)
+
+		err = d.downloadMultipart(ctx, f, job, hooks)
 		if err == nil {
 			if err := closeFile(); err != nil {
 				return fmt.Errorf("close temp file before finalize: %w", err)
@@ -112,10 +139,17 @@ func (d *HTTPDownloader) Run(ctx context.Context, job *Job, onProgress ProgressF
 		if !errors.Is(err, errRangeNotHonored) {
 			return err
 		}
+
+		// Server changed behavior mid-download. Restart in single connection mode safely.
+		if truncateErr := f.Truncate(0); truncateErr != nil {
+			return fmt.Errorf("truncate temp file after range fallback: %w", truncateErr)
+		}
 		job.Chunks = nil
+		job.Downloaded = 0
+		emitState(hooks, job)
 	}
 
-	if err := d.downloadSingle(ctx, f, job, onProgress); err != nil {
+	if err := d.downloadSingle(ctx, f, job, hooks); err != nil {
 		return err
 	}
 	if err := closeFile(); err != nil {
@@ -125,8 +159,8 @@ func (d *HTTPDownloader) Run(ctx context.Context, job *Job, onProgress ProgressF
 	return finalizeOutput(job)
 }
 
-func (d *HTTPDownloader) probe(ctx context.Context, rawURL string) (ProbeResult, error) {
-	probe, err := d.probeWithHead(ctx, rawURL)
+func (d *HTTPDownloader) probe(ctx context.Context, rawURL string, hooks RunnerHooks) (ProbeResult, error) {
+	probe, err := d.probeWithHead(ctx, rawURL, hooks)
 	if err == nil {
 		if probe.ContentLength > 0 || probe.ETag != "" || probe.LastModified != "" {
 			if probe.AcceptRanges == "bytes" {
@@ -136,15 +170,13 @@ func (d *HTTPDownloader) probe(ctx context.Context, rawURL string) (ProbeResult,
 		}
 	}
 
-	return d.probeWithGet(ctx, rawURL)
+	return d.probeWithGet(ctx, rawURL, hooks)
 }
 
-func (d *HTTPDownloader) probeWithHead(ctx context.Context, rawURL string) (ProbeResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	resp, err := d.client.Do(req)
+func (d *HTTPDownloader) probeWithHead(ctx context.Context, rawURL string, hooks RunnerHooks) (ProbeResult, error) {
+	resp, err := d.doRequestWithRetry(ctx, "probe_head", hooks, func(reqCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(reqCtx, http.MethodHead, rawURL, nil)
+	}, isRetryableHTTPStatus)
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -153,18 +185,18 @@ func (d *HTTPDownloader) probeWithHead(ctx context.Context, rawURL string) (Prob
 	if resp.StatusCode >= 400 {
 		return ProbeResult{}, fmt.Errorf("head request failed: %s", resp.Status)
 	}
-
 	return readProbe(resp, resp.Request.URL.String()), nil
 }
 
-func (d *HTTPDownloader) probeWithGet(ctx context.Context, rawURL string) (ProbeResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	req.Header.Set("Range", "bytes=0-0")
-
-	resp, err := d.client.Do(req)
+func (d *HTTPDownloader) probeWithGet(ctx context.Context, rawURL string, hooks RunnerHooks) (ProbeResult, error) {
+	resp, err := d.doRequestWithRetry(ctx, "probe_get", hooks, func(reqCtx context.Context) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		return req, nil
+	}, isRetryableHTTPStatus)
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -222,71 +254,92 @@ func parseContentRangeTotal(header string) (int64, bool) {
 	return total, true
 }
 
-func (d *HTTPDownloader) downloadSingle(ctx context.Context, f *os.File, job *Job, onProgress ProgressFunc) error {
+func (d *HTTPDownloader) downloadSingle(ctx context.Context, f *os.File, job *Job, hooks RunnerHooks) error {
 	offset := job.Downloaded
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, job.URL, nil)
-	if err != nil {
-		return err
-	}
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		if job.ETag != "" {
-			req.Header.Set("If-Range", job.ETag)
-		} else if job.LastModified != "" {
-			req.Header.Set("If-Range", job.LastModified)
-		}
-	}
+	readRetry := 0
 
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if offset > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		if job.TotalSize > 0 && job.Downloaded >= job.TotalSize {
-			return nil
-		}
-		return errRangeNotHonored
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("download failed: %s", resp.Status)
-	}
-
-	if offset > 0 && resp.StatusCode == http.StatusOK {
-		if err := f.Truncate(0); err != nil {
-			return fmt.Errorf("truncate after range ignored: %w", err)
-		}
-		offset = 0
-		job.Downloaded = 0
-	}
-
-	buf := make([]byte, 64*1024)
 	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := f.WriteAt(buf[:n], offset); wErr != nil {
-				return fmt.Errorf("write file: %w", wErr)
+		resp, err := d.doRequestWithRetry(ctx, "single_download_request", hooks, func(reqCtx context.Context) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, job.URL, nil)
+			if reqErr != nil {
+				return nil, reqErr
 			}
-			offset += int64(n)
-			if onProgress != nil {
-				onProgress(-1, int64(n))
+			if offset > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+				if job.ETag != "" {
+					req.Header.Set("If-Range", job.ETag)
+				} else if job.LastModified != "" {
+					req.Header.Set("If-Range", job.LastModified)
+				}
 			}
+			return req, nil
+		}, isRetryableHTTPStatus)
+		if err != nil {
+			return err
 		}
-		if rErr == io.EOF {
-			return nil
+
+		if offset > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			resp.Body.Close()
+			if job.TotalSize > 0 && offset >= job.TotalSize {
+				job.Downloaded = offset
+				emitState(hooks, job)
+				return nil
+			}
+			return errRangeNotHonored
 		}
-		if rErr != nil {
-			return rErr
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return fmt.Errorf("download failed: %s", resp.Status)
+		}
+		if offset > 0 && resp.StatusCode == http.StatusOK {
+			resp.Body.Close()
+			if err := f.Truncate(0); err != nil {
+				return fmt.Errorf("truncate after range ignored: %w", err)
+			}
+			offset = 0
+			job.Downloaded = 0
+			emitState(hooks, job)
+			continue
+		}
+
+		buf := make([]byte, 64*1024)
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, wErr := f.WriteAt(buf[:n], offset); wErr != nil {
+					resp.Body.Close()
+					return fmt.Errorf("write file: %w", wErr)
+				}
+				offset += int64(n)
+				job.Downloaded = offset
+				if hooks.OnProgress != nil {
+					hooks.OnProgress(-1, int64(n))
+				}
+			}
+			if rErr == io.EOF {
+				resp.Body.Close()
+				return nil
+			}
+			if rErr != nil {
+				resp.Body.Close()
+				if !isRetryableReadError(rErr) || !job.RangeSupported || readRetry >= d.retryPolicy.MaxAttempts-1 {
+					return rErr
+				}
+				readRetry++
+				if hooks.OnRetry != nil {
+					hooks.OnRetry("single_download_read", readRetry, rErr)
+				}
+				if err := sleepWithContext(ctx, d.backoffDuration(readRetry)); err != nil {
+					return err
+				}
+				break
+			}
 		}
 	}
 }
 
-func (d *HTTPDownloader) downloadMultipart(ctx context.Context, f *os.File, job *Job, onProgress ProgressFunc) error {
-	var (
-		wg sync.WaitGroup
-	)
+func (d *HTTPDownloader) downloadMultipart(ctx context.Context, f *os.File, job *Job, hooks RunnerHooks) error {
+	var wg sync.WaitGroup
 	errCh := make(chan error, len(job.Chunks))
 
 	for i := range job.Chunks {
@@ -298,7 +351,7 @@ func (d *HTTPDownloader) downloadMultipart(ctx context.Context, f *os.File, job 
 		wg.Add(1)
 		go func(ch *ChunkProgress) {
 			defer wg.Done()
-			if err := d.downloadChunk(ctx, f, job, ch, onProgress); err != nil {
+			if err := d.downloadChunk(ctx, f, job, ch, hooks); err != nil {
 				errCh <- err
 			}
 		}(chunk)
@@ -312,72 +365,280 @@ func (d *HTTPDownloader) downloadMultipart(ctx context.Context, f *os.File, job 
 			return err
 		}
 	}
-
 	return nil
 }
 
-func (d *HTTPDownloader) downloadChunk(ctx context.Context, f *os.File, job *Job, chunk *ChunkProgress, onProgress ProgressFunc) error {
+func (d *HTTPDownloader) downloadChunk(ctx context.Context, f *os.File, job *Job, chunk *ChunkProgress, hooks RunnerHooks) error {
 	start := chunk.Start + chunk.Downloaded
 	if start > chunk.End {
 		return nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, job.URL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, chunk.End))
-	if job.ETag != "" {
-		req.Header.Set("If-Range", job.ETag)
-	} else if job.LastModified != "" {
-		req.Header.Set("If-Range", job.LastModified)
-	}
-
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusOK {
-		return errRangeNotHonored
-	}
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		if chunk.Downloaded >= chunk.Length() {
-			return nil
-		}
-		return errRangeNotHonored
-	}
-	if resp.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("chunk request failed: %s", resp.Status)
-	}
-
-	offset := start
-	buf := make([]byte, 64*1024)
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := f.WriteAt(buf[:n], offset); wErr != nil {
-				return fmt.Errorf("write chunk: %w", wErr)
+	readRetry := 0
+	for start <= chunk.End {
+		resp, err := d.doRequestWithRetry(ctx, "chunk_download_request", hooks, func(reqCtx context.Context) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, job.URL, nil)
+			if reqErr != nil {
+				return nil, reqErr
 			}
-			offset += int64(n)
-			if onProgress != nil {
-				onProgress(chunk.Index, int64(n))
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, chunk.End))
+			if job.ETag != "" {
+				req.Header.Set("If-Range", job.ETag)
+			} else if job.LastModified != "" {
+				req.Header.Set("If-Range", job.LastModified)
+			}
+			return req, nil
+		}, isRetryableHTTPStatus)
+		if err != nil {
+			return err
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			resp.Body.Close()
+			return errRangeNotHonored
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			resp.Body.Close()
+			if chunk.Downloaded >= chunk.Length() {
+				return nil
+			}
+			return errRangeNotHonored
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return fmt.Errorf("chunk request failed: %s", resp.Status)
+		}
+
+		offset := start
+		buf := make([]byte, 64*1024)
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, wErr := f.WriteAt(buf[:n], offset); wErr != nil {
+					resp.Body.Close()
+					return fmt.Errorf("write chunk: %w", wErr)
+				}
+				offset += int64(n)
+				chunk.Downloaded += int64(n)
+				if hooks.OnProgress != nil {
+					hooks.OnProgress(chunk.Index, int64(n))
+				}
+			}
+			if rErr == io.EOF {
+				resp.Body.Close()
+				start = offset
+				readRetry = 0
+				if start > chunk.End {
+					return nil
+				}
+				break
+			}
+			if rErr != nil {
+				resp.Body.Close()
+				if !isRetryableReadError(rErr) || readRetry >= d.retryPolicy.MaxAttempts-1 {
+					return rErr
+				}
+				readRetry++
+				if hooks.OnRetry != nil {
+					hooks.OnRetry("chunk_download_read", readRetry, rErr)
+				}
+				if err := sleepWithContext(ctx, d.backoffDuration(readRetry)); err != nil {
+					return err
+				}
+				start = offset
+				break
 			}
 		}
-		if rErr == io.EOF {
-			return nil
+	}
+	return nil
+}
+
+func (d *HTTPDownloader) doRequestWithRetry(
+	ctx context.Context,
+	stage string,
+	hooks RunnerHooks,
+	newRequest func(ctx context.Context) (*http.Request, error),
+	retryableStatus func(int) bool,
+) (*http.Response, error) {
+	maxAttempts := d.retryPolicy.MaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		req, err := newRequest(ctx)
+		if err != nil {
+			return nil, err
 		}
-		if rErr != nil {
-			return rErr
+
+		retryableFailure := false
+		resp, err := d.client.Do(req)
+		if err == nil {
+			if retryableStatus == nil || !retryableStatus(resp.StatusCode) {
+				return resp, nil
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*1024))
+			resp.Body.Close()
+			err = fmt.Errorf("transient http status: %s", resp.Status)
+			retryableFailure = true
 		}
+
+		if !retryableFailure && !isRetryableRequestError(err) {
+			return nil, fmt.Errorf("%s failed (attempt %d/%d): %w", stage, attempt, maxAttempts, err)
+		}
+		if attempt >= maxAttempts {
+			if err == nil {
+				return nil, fmt.Errorf("request failed at %s", stage)
+			}
+			return nil, fmt.Errorf("%s failed (attempt %d/%d): %w", stage, attempt, maxAttempts, err)
+		}
+
+		lastErr = err
+		if hooks.OnRetry != nil {
+			hooks.OnRetry(stage, attempt, err)
+		}
+		if err := sleepWithContext(ctx, d.backoffDuration(attempt)); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, fmt.Errorf("%s failed after retries: %w", stage, lastErr)
+}
+
+func (d *HTTPDownloader) backoffDuration(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	base := d.retryPolicy.BaseBackoff
+	if base <= 0 {
+		base = 200 * time.Millisecond
+	}
+	max := d.retryPolicy.MaxBackoff
+	if max <= 0 {
+		max = 2 * time.Second
+	}
+	backoff := base * time.Duration(1<<(attempt-1))
+	if backoff > max {
+		backoff = max
+	}
+	if d.requestDelay > 0 {
+		backoff += d.requestDelay
+	}
+	return backoff
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusRequestTimeout ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout ||
+		code >= 500
+}
+
+func isRetryableRequestError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return ne.Timeout() || ne.Temporary()
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	return false
+}
+
+func isRetryableReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return isRetryableRequestError(err)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
+func emitState(hooks RunnerHooks, job *Job) {
+	if hooks.OnState == nil || job == nil {
+		return
+	}
+	hooks.OnState(cloneJob(job))
+}
+
 func finalizeOutput(job *Job) error {
-	if err := os.Rename(job.TempPath, job.OutputPath); err != nil {
+	if err := os.Rename(job.TempPath, job.OutputPath); err == nil {
+		return syncDir(filepath.Dir(job.OutputPath))
+	} else if !isCrossDeviceErr(err) {
 		return fmt.Errorf("move temp to output: %w", err)
 	}
-	job.Status = StatusCompleted
+
+	src, err := os.Open(job.TempPath)
+	if err != nil {
+		return fmt.Errorf("open temp for copy fallback: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(job.OutputPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("create output for copy fallback: %w", err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		return fmt.Errorf("copy temp to output: %w", err)
+	}
+	if err := dst.Sync(); err != nil {
+		dst.Close()
+		return fmt.Errorf("sync output file: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("close output file: %w", err)
+	}
+	if err := os.Remove(job.TempPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove temp file after copy fallback: %w", err)
+	}
+	return syncDir(filepath.Dir(job.OutputPath))
+}
+
+func isCrossDeviceErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return errors.Is(linkErr.Err, syscall.EXDEV)
+	}
+	return errors.Is(err, syscall.EXDEV)
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return nil
+	}
 	return nil
 }
