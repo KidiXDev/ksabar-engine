@@ -464,6 +464,10 @@ func (m *Manager) onRunnerState(id string, state *Job) {
 	job.RangeSupported = state.RangeSupported
 	job.ETag = state.ETag
 	job.LastModified = state.LastModified
+	job.ChecksumAlgo = state.ChecksumAlgo
+	job.ChecksumExpect = state.ChecksumExpect
+	job.ChecksumActual = state.ChecksumActual
+	job.ChecksumOK = state.ChecksumOK
 	job.Downloaded = state.Downloaded
 	if len(state.Chunks) == 0 {
 		job.Chunks = nil

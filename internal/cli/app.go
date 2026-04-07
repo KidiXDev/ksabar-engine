@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/kidixdev/ksabar-engine/internal/downloader"
-	"github.com/kidixdev/ksabar-engine/internal/downloader/store"
+	"github.com/kidixdev/ksabar-engine/internal/store"
 )
 
 var errQuitRequested = errors.New("quit requested")
@@ -53,6 +53,7 @@ func NewApp() (*App, error) {
 	}
 
 	runner := downloader.NewHTTPDownloader(httpClient, cfg.ChunkSize, cfg.Connections)
+	runner.ApplyConfig(cfg)
 	mgr, err := downloader.NewManager(cfg, stateStore, runner)
 	if err != nil {
 		return nil, err

@@ -37,6 +37,10 @@ type Job struct {
 	RangeSupported bool            `json:"range_supported"`
 	ETag           string          `json:"etag"`
 	LastModified   string          `json:"last_modified"`
+	ChecksumAlgo   string          `json:"checksum_algo,omitempty"`
+	ChecksumExpect string          `json:"checksum_expected,omitempty"`
+	ChecksumActual string          `json:"checksum_actual,omitempty"`
+	ChecksumOK     bool            `json:"checksum_ok"`
 	Error          string          `json:"error,omitempty"`
 	Connections    int             `json:"connections"`
 	ChunkSize      int64           `json:"chunk_size"`
@@ -58,12 +62,55 @@ type ProbeResult struct {
 	RangeSupported bool
 	ETag           string
 	LastModified   string
+	ChecksumAlgo   string
+	ChecksumExpect string
+}
+
+type ErrorClass string
+
+const (
+	ErrorClassDefault            ErrorClass = "default"
+	ErrorClassHTTP429            ErrorClass = "http_429"
+	ErrorClassHTTPTimeout        ErrorClass = "http_timeout"
+	ErrorClassHTTP5xx            ErrorClass = "http_5xx"
+	ErrorClassTransportTimeout   ErrorClass = "transport_timeout"
+	ErrorClassTransportTransient ErrorClass = "transport_transient"
+	ErrorClassReadUnexpectedEOF  ErrorClass = "read_unexpected_eof"
+	ErrorClassReadTransient      ErrorClass = "read_transient"
+)
+
+type RetryRule struct {
+	MaxAttempts     int
+	BaseBackoff     time.Duration
+	MaxBackoff      time.Duration
+	JitterFraction  float64
+	HonorRetryAfter bool
+}
+
+type RetryPolicyConfig struct {
+	Default      RetryRule
+	ByErrorClass map[ErrorClass]RetryRule
+}
+
+type ChecksumConfig struct {
+	Enabled   bool
+	Algorithm string
+	Verify    bool
+}
+
+type BandwidthConfig struct {
+	GlobalBytesPerSec int64
+	PerJobBytesPerSec int64
+	BurstBytes        int64
 }
 
 type Config struct {
 	MaxConcurrent int
 	ChunkSize     int64
 	Connections   int
+	Checksum      ChecksumConfig
+	Bandwidth     BandwidthConfig
+	RetryPolicy   RetryPolicyConfig
 	AutoStart     bool
 	ShutdownGrace time.Duration
 }
@@ -73,6 +120,65 @@ func DefaultConfig() Config {
 		MaxConcurrent: 2,
 		ChunkSize:     4 * 1024 * 1024,
 		Connections:   4,
+		Checksum: ChecksumConfig{
+			Enabled:   true,
+			Algorithm: "sha256",
+			Verify:    true,
+		},
+		Bandwidth: BandwidthConfig{},
+		RetryPolicy: RetryPolicyConfig{
+			Default: RetryRule{
+				MaxAttempts:    4,
+				BaseBackoff:    200 * time.Millisecond,
+				MaxBackoff:     2 * time.Second,
+				JitterFraction: 0.1,
+			},
+			ByErrorClass: map[ErrorClass]RetryRule{
+				ErrorClassHTTP429: {
+					MaxAttempts:     6,
+					BaseBackoff:     500 * time.Millisecond,
+					MaxBackoff:      8 * time.Second,
+					JitterFraction:  0.15,
+					HonorRetryAfter: true,
+				},
+				ErrorClassHTTPTimeout: {
+					MaxAttempts:    4,
+					BaseBackoff:    250 * time.Millisecond,
+					MaxBackoff:     3 * time.Second,
+					JitterFraction: 0.1,
+				},
+				ErrorClassHTTP5xx: {
+					MaxAttempts:    4,
+					BaseBackoff:    300 * time.Millisecond,
+					MaxBackoff:     3 * time.Second,
+					JitterFraction: 0.1,
+				},
+				ErrorClassTransportTimeout: {
+					MaxAttempts:    4,
+					BaseBackoff:    200 * time.Millisecond,
+					MaxBackoff:     2 * time.Second,
+					JitterFraction: 0.1,
+				},
+				ErrorClassTransportTransient: {
+					MaxAttempts:    4,
+					BaseBackoff:    200 * time.Millisecond,
+					MaxBackoff:     2 * time.Second,
+					JitterFraction: 0.1,
+				},
+				ErrorClassReadUnexpectedEOF: {
+					MaxAttempts:    3,
+					BaseBackoff:    150 * time.Millisecond,
+					MaxBackoff:     1500 * time.Millisecond,
+					JitterFraction: 0.1,
+				},
+				ErrorClassReadTransient: {
+					MaxAttempts:    3,
+					BaseBackoff:    150 * time.Millisecond,
+					MaxBackoff:     1500 * time.Millisecond,
+					JitterFraction: 0.1,
+				},
+			},
+		},
 		AutoStart:     true,
 		ShutdownGrace: 10 * time.Second,
 	}

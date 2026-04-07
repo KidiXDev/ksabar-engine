@@ -3,6 +3,8 @@ package downloader
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,6 +221,191 @@ func TestHTTPDownloaderCancellationStopsRun(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected cancellation error")
 	}
+}
+
+func TestHTTPDownloaderChecksumPipelineVerified(t *testing.T) {
+	payload := []byte("checksum-payload-v1")
+	expected := checksumHex(t, payload)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Checksum-Sha256", expected)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "checksum.bin")
+	job := &Job{URL: server.URL, OutputPath: outPath, TempPath: outPath + ".part", Connections: 1}
+
+	d := NewHTTPDownloader(server.Client(), 64*1024, 1)
+	d.requestDelay = 0
+	if err := d.Run(context.Background(), job, RunnerHooks{}); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+
+	if !job.ChecksumOK {
+		t.Fatalf("expected checksum verification success")
+	}
+	if !strings.EqualFold(job.ChecksumActual, expected) {
+		t.Fatalf("checksum mismatch: got %s want %s", job.ChecksumActual, expected)
+	}
+}
+
+func TestHTTPDownloaderChecksumPipelineMismatchFails(t *testing.T) {
+	payload := []byte("checksum-payload-mismatch")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Checksum-Sha256", strings.Repeat("0", 64))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "checksum-mismatch.bin")
+	job := &Job{URL: server.URL, OutputPath: outPath, TempPath: outPath + ".part", Connections: 1}
+
+	d := NewHTTPDownloader(server.Client(), 64*1024, 1)
+	d.requestDelay = 0
+	err := d.Run(context.Background(), job, RunnerHooks{})
+	if err == nil {
+		t.Fatalf("expected checksum verification failure")
+	}
+	if !strings.Contains(err.Error(), "checksum verification failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestHTTPDownloaderRetryPolicyPerErrorClass429(t *testing.T) {
+	var attempts int32
+	payload := []byte("retry-after-payload")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		call := atomic.AddInt32(&attempts, 1)
+		if call < 3 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "retry-429.bin")
+	job := &Job{URL: server.URL, OutputPath: outPath, TempPath: outPath + ".part", Connections: 1}
+
+	d := NewHTTPDownloader(server.Client(), 64*1024, 1)
+	cfg := DefaultConfig()
+	cfg.RetryPolicy.Default = RetryRule{MaxAttempts: 2, BaseBackoff: 0, MaxBackoff: 0, JitterFraction: 0}
+	cfg.RetryPolicy.ByErrorClass[ErrorClassHTTP429] = RetryRule{MaxAttempts: 4, BaseBackoff: 0, MaxBackoff: 0, JitterFraction: 0, HonorRetryAfter: true}
+	d.ApplyConfig(cfg)
+	d.requestDelay = 0
+
+	start := time.Now()
+	err := d.Run(context.Background(), job, RunnerHooks{})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if atomic.LoadInt32(&attempts) != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+	if elapsed := time.Since(start); elapsed < 2*time.Second {
+		t.Fatalf("expected retry-after delay to be honored, elapsed=%v", elapsed)
+	}
+}
+
+func TestHTTPDownloaderRetryPolicyPerErrorClassNoRetryOn400(t *testing.T) {
+	var calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	d := NewHTTPDownloader(server.Client(), 64*1024, 1)
+	d.requestDelay = 0
+	job := &Job{URL: server.URL, OutputPath: filepath.Join(t.TempDir(), "noretry-400.bin"), TempPath: filepath.Join(t.TempDir(), "noretry-400.bin.part"), Connections: 1}
+
+	err := d.Run(context.Background(), job, RunnerHooks{})
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("expected no retry loops for 400 (head + fallback get), calls=%d", calls)
+	}
+}
+
+func TestHTTPDownloaderBandwidthPerJobLimit(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), 32*1024)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "limited.bin")
+	job := &Job{URL: server.URL, OutputPath: outPath, TempPath: outPath + ".part", Connections: 1}
+
+	d := NewHTTPDownloader(server.Client(), 64*1024, 1)
+	cfg := DefaultConfig()
+	cfg.Bandwidth = BandwidthConfig{PerJobBytesPerSec: 16 * 1024, BurstBytes: 8 * 1024}
+	d.ApplyConfig(cfg)
+	d.requestDelay = 0
+
+	start := time.Now()
+	if err := d.Run(context.Background(), job, RunnerHooks{}); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 1200*time.Millisecond {
+		t.Fatalf("expected limiter to throttle throughput, elapsed=%v", elapsed)
+	}
+}
+
+func checksumHex(t *testing.T, data []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func mustParseRange(t *testing.T, rangeHeader string, total int64) (int64, int64) {
